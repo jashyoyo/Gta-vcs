@@ -1,0 +1,42 @@
+name: Build JASH GTA VCS PortMaster
+on:
+  workflow_dispatch:
+    inputs:
+      toolchain:
+        description: "gcc = reference build (device needs glibc 2.38+); zig = glibc 2.31 target, static libc++ (experimental)"
+        default: gcc
+        type: choice
+        options:
+          - gcc
+          - zig
+      gen_opt:
+        description: "Optimisation level of the ~230 generated units (3 = fastest code, slowest build)"
+        default: "3"
+        type: choice
+        options:
+          - "3"
+          - "2"
+          - "1"
+      pgo:
+        description: "Profile-guided optimisation (gcc only)"
+        default: "use"
+        type: choice
+        options:
+          - "use"
+          - "off"
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    container: debian:trixie
+    steps:
+      - name: Install git
+        run: apt-get update -qq && apt-get install -y -qq git ca-certificates
+      - uses: actions/checkout@v4
+      - name: Build and package
+        run: bash build/ci/build-port.sh "${{ inputs.toolchain }}" "${{ inputs.gen_opt }}" "${{ inputs.pgo }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jashgtavcs-${{ inputs.toolchain }}
+          path: out/jashgtavcs-*.zip
+          retention-days: 30

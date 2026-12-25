@@ -1,0 +1,7 @@
+av_channel_layout_default
+av_channel_layout_uninit
+av_frame_alloc
+av_frame_free
+av_frame_unref
+av_rescale_q
+av_rescale_rnd

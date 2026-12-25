@@ -1,0 +1,5 @@
+# Pinned upstream sources. Do not change without re-testing every patch.
+RECOMP_REPO=https://github.com/OverkillLabs3/vice-city-stories-recomp
+RECOMP_COMMIT=8d15d832841aaf2072bb00a021f273d8b2664674
+GLOS_REPO=https://github.com/nyakaspeter/glOSports-gtavcs-psp
+GLOS_COMMIT=ddf31dc5bfae9acbb6fdcb0366ccf5aa677dbe30

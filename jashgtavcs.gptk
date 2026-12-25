@@ -1,0 +1,2 @@
+# No button-to-key mapping: the game reads the controller through SDL.
+# gptokeyb is started only so that the PortMaster quit combo (Select + Start) can close the game.

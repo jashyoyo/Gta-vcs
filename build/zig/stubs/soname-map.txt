@@ -1,0 +1,8 @@
+sdl.sym libSDL2-2.0.so.0
+egl.sym libEGL.so.1
+gles.sym libGLESv2.so.2
+avcodec.sym libavcodec.so.61
+avformat.sym libavformat.so.61
+avutil.sym libavutil.so.59
+swresample.sym libswresample.so.5
+swscale.sym libswscale.so.8

@@ -1,0 +1,6 @@
+av_find_best_stream
+av_read_frame
+av_seek_frame
+avformat_close_input
+avformat_find_stream_info
+avformat_open_input

@@ -1,0 +1,5 @@
+swr_alloc_set_opts2
+swr_convert
+swr_free
+swr_get_delay
+swr_init

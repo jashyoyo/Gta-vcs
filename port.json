@@ -1,0 +1,19 @@
+{
+  "version": 4,
+  "name": "jashgtavcs.zip",
+  "items": ["JASH GTA VCS.sh", "jashgtavcs"],
+  "items_opt": null,
+  "attr": {
+    "title": "JASH GTA VCS PORTMASTER",
+    "porter": ["JASH"],
+    "desc": "Grand Theft Auto: Vice City Stories - native static recompilation of the PSP game (glOSports-gtavcs-psp / PSPRecomp), adapted for RK3326 handhelds.",
+    "inst": "Requires your own US v1.03 UMD (ULUS-10160) files. See jashgtavcs/game/README.txt.",
+    "genres": ["action"],
+    "image": {},
+    "rtr": false,
+    "exp": true,
+    "runtime": null,
+    "reqs": [],
+    "arch": ["armhf"]
+  }
+}

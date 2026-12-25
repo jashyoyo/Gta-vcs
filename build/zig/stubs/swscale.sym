@@ -1,0 +1,3 @@
+sws_freeContext
+sws_getContext
+sws_scale

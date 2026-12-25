@@ -1,0 +1,282 @@
+From 4c8359d58fd0073af909998a51908ee79bdd303c Mon Sep 17 00:00:00 2001
+From: JASH <jash@example.invalid>
+Date: Sun, 20 Dec 2026 07:44:45 +0000
+Subject: [PATCH 1/2] RK3326: SDL2/KMSDRM window and GLES2 context instead of
+ Mali fbdev
+
+---
+ profiles/vcs/host/ge_gpu_backend_gles2.cpp | 152 ++++++++++++---------
+ 1 file changed, 87 insertions(+), 65 deletions(-)
+
+diff --git a/profiles/vcs/host/ge_gpu_backend_gles2.cpp b/profiles/vcs/host/ge_gpu_backend_gles2.cpp
+index 1a333ce..d7cb0b5 100644
+--- a/profiles/vcs/host/ge_gpu_backend_gles2.cpp
++++ b/profiles/vcs/host/ge_gpu_backend_gles2.cpp
+@@ -1,12 +1,15 @@
+ #include "ge_gpu_backend.hpp"
+ 
+-// GE backend on OpenGL ES 2.0 for GPUs without Vulkan, written for ARM's
+-// closed Mali-400 driver (r6p2), whose only output is EGL on /dev/fb0.
++// GE backend on OpenGL ES 2.0 for GPUs without Vulkan. Written for ARM's
++// closed Mali-400 driver on the GA36-MB (EGL on /dev/fb0); the JASH PortMaster
++// port (RK3326 handhelds: R36S and clones, Mesa Panfrost) replaces that
++// output with an SDL2 window and GLES 2 context (KMSDRM on the handhelds), so
++// no /dev/mali, no /dev/fb0 and no vendor EGL window type are needed.
+ // It follows the Vulkan backend's model: one render target (colour texture,
+ // depth renderbuffer, FBO) per PSP framebuffer address, the frame's draws
+ // replayed at the frame's end, and the display target scaled onto the screen.
+-// It only starts when /dev/mali exists (ARM's driver loaded, as under
+-// "glos-gpu run mali"); otherwise the software rasterizer stays active.
++// If the SDL window or GLES 2 context cannot be created, the software
++// rasterizer stays active.
+ //
+ // Two threads. The GE thread (the backend API) only collects a frame:
+ // vertices, draws, decoded textures, render-target sizes. At the frame's end
+@@ -29,8 +32,9 @@
+ #include <GLES2/gl2.h>
+ #include <GLES2/gl2ext.h>
+ 
++#include <SDL.h>
++
+ #include <fcntl.h>
+-#include <linux/fb.h>
+ #include <sys/ioctl.h>
+ #include <unistd.h>
+ 
+@@ -67,12 +71,6 @@ constexpr std::size_t kMaxFrameVertices = 1u << 20u;
+ // Decoded textures kept on the GPU before least-recently-used ones go.
+ constexpr std::size_t kTextureBudgetBytes = 48u * 1024u * 1024u;
+ 
+-// ARM's fbdev native window type (EGL/fbdev_window.h).
+-struct FbdevWindow {
+-    unsigned short width;
+-    unsigned short height;
+-};
+-
+ struct Vertex {
+     float x{};
+     float y{};
+@@ -361,7 +359,12 @@ struct RenderState {
+     std::uint64_t shader_source_hash{};
+     std::size_t cache_loaded{};
+     std::size_t cache_saved{};
+-    FbdevWindow window{};
++    // JASH/RK3326: the window and context come from SDL (KMSDRM on the
++    // handhelds). `display`/`surface`/`context` above are the EGL handles
++    // of that SDL context, kept for the optional upload context and logging;
++    // buffers are swapped with SDL_GL_SwapWindow, which also does the KMS flip.
++    SDL_Window *sdl_window{};
++    SDL_GLContext sdl_context{};
+     std::uint32_t screen_width{640u};
+     std::uint32_t screen_height{480u};
+     std::uint32_t target_width{kReferenceWidth};
+@@ -513,18 +516,6 @@ Gles2State &state() {
+     return s;
+ }
+ 
+-bool fbdev_size(std::uint32_t &width, std::uint32_t &height) {
+-    const int fd = open("/dev/fb0", O_RDONLY);
+-    if (fd < 0) return false;
+-    fb_var_screeninfo info{};
+-    const bool ok = ioctl(fd, FBIOGET_VSCREENINFO, &info) == 0;
+-    close(fd);
+-    if (!ok || info.xres == 0u || info.yres == 0u) return false;
+-    width = info.xres;
+-    height = info.yres;
+-    return true;
+-}
+-
+ bool has_extension(const char *name) {
+     const char *list = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
+     return list != nullptr && std::strstr(list, name) != nullptr;
+@@ -2164,7 +2155,7 @@ void swap(RenderState &r, std::uint64_t psp_draws, std::uint64_t gl_draws) {
+     draw_fps(r);
+     pace_present();
+     const auto swap_start = std::chrono::steady_clock::now();
+-    eglSwapBuffers(r.display, r.surface);
++    SDL_GL_SwapWindow(r.sdl_window);
+     const auto now = std::chrono::steady_clock::now();
+     r.fps_ns[3] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - swap_start).count());
+     if (r.fps_frames == 0u && r.fps_start.time_since_epoch().count() == 0) r.fps_start = now;
+@@ -2650,8 +2641,8 @@ void destroy_gl_objects(RenderState &r) {
+ 
+ void render_thread_main(Gles2State *s) {
+     RenderState &r = s->render;
+-    if (eglMakeCurrent(r.display, r.surface, r.surface, r.context) != EGL_TRUE)
+-        std::cerr << "[gles2] render thread: eglMakeCurrent failed 0x" << std::hex << eglGetError() << std::dec << '\n';
++    if (SDL_GL_MakeCurrent(r.sdl_window, r.sdl_context) != 0)
++        std::cerr << "[gles2] render thread: SDL_GL_MakeCurrent failed: " << SDL_GetError() << '\n';
+     for (;;) {
+         std::unique_ptr<Frame> frame;
+         const auto idle_start = std::chrono::steady_clock::now();
+@@ -2686,7 +2677,7 @@ void render_thread_main(Gles2State *s) {
+         s->spare.push_back(std::move(frame));
+     }
+     destroy_gl_objects(r);
+-    eglMakeCurrent(r.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++    SDL_GL_MakeCurrent(r.sdl_window, nullptr);
+ }
+ 
+ // VCS_GLES_UPLOAD_THREAD: uploads the GE thread's decoded textures on a
+@@ -2873,10 +2864,14 @@ void destroy_backend(Gles2State &s) noexcept {
+     if (r.display != EGL_NO_DISPLAY) {
+         if (r.upload_context != EGL_NO_CONTEXT) eglDestroyContext(r.display, r.upload_context);
+         if (r.upload_surface != EGL_NO_SURFACE) eglDestroySurface(r.display, r.upload_surface);
+-        if (r.context != EGL_NO_CONTEXT) eglDestroyContext(r.display, r.context);
+-        if (r.surface != EGL_NO_SURFACE) eglDestroySurface(r.display, r.surface);
+-        eglTerminate(r.display);
+     }
++    // The EGL display, surface and main context belong to SDL: it destroys
++    // them (and restores the KMS mode) with the context, window and video subsystem.
++    if (r.sdl_context != nullptr) SDL_GL_DeleteContext(r.sdl_context);
++    if (r.sdl_window != nullptr) SDL_DestroyWindow(r.sdl_window);
++    if (r.sdl_window != nullptr || r.sdl_context != nullptr) SDL_QuitSubSystem(SDL_INIT_VIDEO);
++    r.sdl_context = nullptr;
++    r.sdl_window = nullptr;
+     r.display = EGL_NO_DISPLAY;
+     r.surface = EGL_NO_SURFACE;
+     r.context = EGL_NO_CONTEXT;
+@@ -2954,14 +2949,46 @@ bool create_upload_context(RenderState &r, EGLConfig config, std::string &why) {
+ 
+ bool create_backend(Gles2State &s, std::string &error) {
+     RenderState &r = s.render;
+-    if (access("/dev/mali", F_OK) != 0) {
+-        error = "ARM's Mali driver isn't loaded (no /dev/mali); start through glos-gpu run mali";
++    // SDL_VIDEODRIVER comes from the launcher (kmsdrm on the handhelds).
++    if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
++        error = std::string("SDL video init failed: ") + SDL_GetError();
++        return false;
++    }
++    SDL_GL_ResetAttributes();
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
++    SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
++    SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
++    SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
++    SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 0);
++    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);  // the PSP frames draw into their own FBOs
++    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
++    SDL_DisplayMode mode{};
++    if (SDL_GetDesktopDisplayMode(0, &mode) != 0 || mode.w <= 0 || mode.h <= 0) {
++        error = std::string("no display mode: ") + SDL_GetError();
++        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+         return false;
+     }
+-    if (!fbdev_size(r.screen_width, r.screen_height)) {
+-        error = "can't read /dev/fb0";
++    r.sdl_window = SDL_CreateWindow("JASH GTA VCS", 0, 0, mode.w, mode.h,
++                                    SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN);
++    if (r.sdl_window == nullptr) {
++        error = std::string("SDL_CreateWindow failed: ") + SDL_GetError();
++        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+         return false;
+     }
++    SDL_ShowCursor(SDL_DISABLE);
++    r.sdl_context = SDL_GL_CreateContext(r.sdl_window);
++    if (r.sdl_context == nullptr) {
++        error = std::string("SDL_GL_CreateContext (GLES 2) failed: ") + SDL_GetError();
++        return false;  // destroy_backend (the caller) releases the window and video subsystem
++    }
++    {
++        int drawable_w = 0, drawable_h = 0;
++        SDL_GL_GetDrawableSize(r.sdl_window, &drawable_w, &drawable_h);
++        r.screen_width = static_cast<std::uint32_t>(drawable_w > 0 ? drawable_w : mode.w);
++        r.screen_height = static_cast<std::uint32_t>(drawable_h > 0 ? drawable_h : mode.h);
++    }
+     const InternalResolutionDimensions dims = resolve_internal_resolution(vcs_configuration().rendering);
+     // VCS_GLES_SCALE=<25-100>: render the PSP frame at that percentage of the
+     // internal resolution (fewer pixels for the fill-limited Mali-400).
+@@ -2974,43 +3001,36 @@ bool create_backend(Gles2State &s, std::string &error) {
+     // vsync setting of its own; the game paces itself to the PSP's vblank).
+     const char *vsync = std::getenv("VCS_GLES_VSYNC");
+     r.vsync = vsync == nullptr || *vsync == '\0' || std::strcmp(vsync, "0") != 0;
+-    r.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+-    EGLint major = 0;
+-    EGLint minor = 0;
+-    if (r.display == EGL_NO_DISPLAY || eglInitialize(r.display, &major, &minor) != EGL_TRUE) {
+-        error = "eglInitialize failed";
++    // SDL created the EGL display, surface and context; take their handles
++    // (the context is current on this thread) for the optional shared upload
++    // context. Presentation always goes through SDL.
++    r.display = eglGetCurrentDisplay();
++    r.surface = eglGetCurrentSurface(EGL_DRAW);
++    r.context = eglGetCurrentContext();
++    if (r.display == EGL_NO_DISPLAY || r.context == EGL_NO_CONTEXT) {
++        error = "SDL's GLES 2 context is not an EGL context";
+         return false;
+     }
+-    const EGLint attributes[] = {
+-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+-        EGL_NONE
+-    };
++    EGLint major = 0;
++    EGLint minor = 0;
++    eglInitialize(r.display, &major, &minor);  // already initialised by SDL: returns its version
+     EGLConfig config{};
+-    EGLint count = 0;
+-    if (eglChooseConfig(r.display, attributes, &config, 1, &count) != EGL_TRUE || count < 1) {
+-        error = "no EGL config";
+-        return false;
+-    }
+-    r.window.width = static_cast<unsigned short>(r.screen_width);
+-    r.window.height = static_cast<unsigned short>(r.screen_height);
+-    r.surface = eglCreateWindowSurface(r.display, config, reinterpret_cast<EGLNativeWindowType>(&r.window), nullptr);
+-    const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+-    r.context = eglCreateContext(r.display, config, EGL_NO_CONTEXT, context_attributes);
+-    if (r.surface == EGL_NO_SURFACE || r.context == EGL_NO_CONTEXT ||
+-        eglMakeCurrent(r.display, r.surface, r.surface, r.context) != EGL_TRUE) {
+-        error = "EGL surface/context failed: 0x" + std::to_string(eglGetError());
+-        return false;
++    {
++        EGLint config_id = 0;
++        EGLint count = 0;
++        eglQueryContext(r.display, r.context, EGL_CONFIG_ID, &config_id);
++        const EGLint by_id[] = {EGL_CONFIG_ID, config_id, EGL_NONE};
++        if (eglChooseConfig(r.display, by_id, &config, 1, &count) != EGL_TRUE || count < 1) config = EGLConfig{};
+     }
+-    eglSwapInterval(r.display, r.vsync ? 1 : 0);
++    SDL_GL_SetSwapInterval(r.vsync ? 1 : 0);
+     r.depth24 = has_extension("GL_OES_depth24");
+     if (!link_program(r.present_program, kPresentVertex, kPresentFragment, error)) {
+-        eglMakeCurrent(r.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++        SDL_GL_MakeCurrent(r.sdl_window, nullptr);
+         return false;
+     }
+     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+     glClear(GL_COLOR_BUFFER_BIT);
+-    eglSwapBuffers(r.display, r.surface);
++    SDL_GL_SwapWindow(r.sdl_window);
+     // VCS_GLES_SHADER_WARMUP=0: no shader-variants.txt, programs compiled on
+     // first use only.
+     std::size_t warmed = 0u;
+@@ -3044,7 +3064,9 @@ bool create_backend(Gles2State &s, std::string &error) {
+         warm_up_milliseconds = static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now() - started).count());
+     }
+-    std::cout << "[gles2] EGL " << major << '.' << minor << " on fbdev " << r.screen_width << 'x'
++    const char *video_driver = SDL_GetCurrentVideoDriver();
++    std::cout << "[gles2] EGL " << major << '.' << minor << " on SDL/" << (video_driver != nullptr ? video_driver : "?")
++              << ' ' << r.screen_width << 'x'
+               << r.screen_height << ", " << reinterpret_cast<const char *>(glGetString(GL_RENDERER))
+               << ", targets " << r.target_width << 'x' << r.target_height
+               << (r.depth24 ? ", depth24" : ", depth16") << ", render thread";
+@@ -3057,7 +3079,7 @@ bool create_backend(Gles2State &s, std::string &error) {
+     }
+     std::cout << '\n' << std::flush;
+     // The render thread owns the context from here on.
+-    eglMakeCurrent(r.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++    SDL_GL_MakeCurrent(r.sdl_window, nullptr);
+     const char *log = std::getenv("VCS_FPS_LOG");
+     r.log_fps = log != nullptr && *log != '\0' && *log != '0';
+     const char *vbo = std::getenv("VCS_GLES_VBO");
+@@ -3236,7 +3258,7 @@ bool initialize_ge_gpu_backend(std::string &error) {
+     }
+     s.enabled = true;
+     s.report.active = GeGpuBackendKind::Vulkan;  // "a GPU backend"; the enum has no GLES2
+-    s.report.message = "GLES2 GE backend active (ARM Mali fbdev)";
++    s.report.message = "GLES2 GE backend active (SDL2/EGL)";
+     s.report.offscreen_width = s.render.target_width;
+     s.report.offscreen_height = s.render.target_height;
+     s.report.swapchain_active = true;

@@ -1,0 +1,49 @@
+From 08e9b477dde1fef2425468d441c7ed2f27d54e2d Mon Sep 17 00:00:00 2001
+From: JASH <jash@example.invalid>
+Date: Sun, 20 Dec 2026 07:44:45 +0000
+Subject: [PATCH] Clang/Zig: NEON lane-macro parentheses, non-fused vfmaq_n_f32
+ polyfill name
+
+---
+ include/psprecomp/allegrex_context.hpp | 8 ++++----
+ profiles/vcs/host/ge_renderer.cpp      | 5 ++++-
+ 2 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/include/psprecomp/allegrex_context.hpp b/include/psprecomp/allegrex_context.hpp
+index 1081b1a..83b4961 100644
+--- a/include/psprecomp/allegrex_context.hpp
++++ b/include/psprecomp/allegrex_context.hpp
+@@ -729,11 +729,11 @@ struct alignas(16) AllegrexContext {
+         if constexpr (InputLength <= 1u) t = vsetq_lane_f32(0.0f, t, 1);
+         if constexpr (InputLength <= 2u && Side == 4u) t = vsetq_lane_f32(0.0f, t, 2);
+         if constexpr (InputLength < Side) t = vsetq_lane_f32(1.0f, t, Side - 1u);
+-        float32x4_t result = vmulq_lane_f32(vfpu_matrix_column_q<MatrixRegister, Side, 0u>(), vget_low_f32(t), 0);
+-        result = vaddq_f32(result, vmulq_lane_f32(vfpu_matrix_column_q<MatrixRegister, Side, 1u>(), vget_low_f32(t), 1));
+-        result = vaddq_f32(result, vmulq_lane_f32(vfpu_matrix_column_q<MatrixRegister, Side, 2u>(), vget_high_f32(t), 0));
++        float32x4_t result = vmulq_lane_f32((vfpu_matrix_column_q<MatrixRegister, Side, 0u>()), vget_low_f32(t), 0);
++        result = vaddq_f32(result, vmulq_lane_f32((vfpu_matrix_column_q<MatrixRegister, Side, 1u>()), vget_low_f32(t), 1));
++        result = vaddq_f32(result, vmulq_lane_f32((vfpu_matrix_column_q<MatrixRegister, Side, 2u>()), vget_high_f32(t), 0));
+         if constexpr (Side == 4u)
+-            result = vaddq_f32(result, vmulq_lane_f32(vfpu_matrix_column_q<MatrixRegister, Side, 3u>(), vget_high_f32(t), 1));
++            result = vaddq_f32(result, vmulq_lane_f32((vfpu_matrix_column_q<MatrixRegister, Side, 3u>()), vget_high_f32(t), 1));
+         // The scalar form starts each row at 0.0f (and adds a 0 * 0 fourth
+         // product to the last row of a 3x3). A zero added anywhere in a sum only
+         // ever turns an exactly zero running sum positive, so one final + 0.0f on
+diff --git a/profiles/vcs/host/ge_renderer.cpp b/profiles/vcs/host/ge_renderer.cpp
+index 5acb325..2f74829 100644
+--- a/profiles/vcs/host/ge_renderer.cpp
++++ b/profiles/vcs/host/ge_renderer.cpp
+@@ -42,9 +42,12 @@
+ // 32-bit ARM NEON has no fused multiply-add by scalar; the separate multiply
+ // and add give the same results as the scalar path built without contraction.
+ #if !defined(__aarch64__) && !defined(_M_ARM64)
+-static inline float32x4_t vfmaq_n_f32(float32x4_t a, float32x4_t b, float c) noexcept {
++// Not named vfmaq_n_f32 itself: Clang's arm_neon.h defines that for ARMv7 too, as a
++// true fused multiply-add (different float results), and would clash.
++static inline float32x4_t psprecomp_vfmaq_n_f32(float32x4_t a, float32x4_t b, float c) noexcept {
+     return vmlaq_n_f32(a, b, c);
+ }
++#define vfmaq_n_f32 psprecomp_vfmaq_n_f32
+ #endif
+ #else
+ #define PSPRECOMP_GE_ARM_SIMD 0
